@@ -1,25 +1,57 @@
-requests_log = [
-    "10.0.0.1",
-    "10.0.0.2",
-    "10.0.0.2",
-    "10.0.0.2",
-    "192.168.1.15",
-    "10.0.0.2",
+import argparse
+import re
+from collections import Counter
+from pathlib import Path
+
+FAILED_PATTERNS = [
+    re.compile(r"Failed password for (?:invalid user )?(\S+) from (\d+\.\d+\.\d+\.\d+)"),
+    re.compile(r"Connection closed by authenticating user (\S+) (\d+\.\d+\.\d+\.\d+)"),
 ]
 
-threshold = 3
-request_counts = {}
-blocked_ips = set()
 
-for ip in requests_log:
-    request_counts[ip] = request_counts.get(ip, 0) + 1
+def analyze_auth_log(log_path: Path, threshold: int = 5) -> dict[str, int]:
+    ip_counter: Counter[str] = Counter()
 
-    if request_counts[ip] >= threshold and ip not in blocked_ips:
-        blocked_ips.add(ip)
-        print(f"[ВНИМАНИЕ] Обнаружена активность с IP: {ip} (запросов: {request_counts[ip]})")
-        print(f"Рекомендуемая команда для Linux: sudo ufw deny from {ip} to any")
+    if not log_path.exists():
+        raise FileNotFoundError(f"Файл лога не найден: {log_path}")
 
-print("\nИтоговая статистика запросов по IP:")
-for ip, count in request_counts.items():
-    status = "ПОДОЗРИТЕЛЬНЫЙ / ЗАБЛОКИРОВАН" if ip in blocked_ips else "НОРМА"
-    print(f"  {ip}: {count} шт. -> {status}")
+    with log_path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            for pattern in FAILED_PATTERNS:
+                match = pattern.search(line)
+                if match:
+                    ip = match.group(2)
+                    ip_counter[ip] += 1
+                    break
+
+    return {ip: count for ip, count in ip_counter.most_common() if count >= threshold}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Анализ попыток подбора SSH по логам Linux")
+    parser.add_argument(
+        "--log",
+        type=Path,
+        default=Path("/var/log/auth.log"),
+        help="Путь к файлу лога (по умолчанию /var/log/auth.log)",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=int,
+        default=5,
+        help="Порог неудачных попыток для пометки IP как подозрительного",
+    )
+    args = parser.parse_args()
+
+    suspicious = analyze_auth_log(args.log, args.threshold)
+    if not suspicious:
+        print("Подозрительных IP с превышением порога не обнаружено.")
+        return
+
+    print(f"Подозрительные IP (попыток >= {args.threshold}):")
+    for ip, count in suspicious.items():
+        print(f"  - {ip}: {count} попыток")
+
+
+if __name__ == "__main__":
+    main()
